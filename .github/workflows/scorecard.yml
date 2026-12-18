@@ -14,8 +14,7 @@ on:
     - cron: "37 6 * * 1"
   # Run once by hand after merging to publish the first result.
   workflow_dispatch:
-  push:
-    branches: [test/scorecard-run]
+  pull_request:
 
 concurrency:
   group: openssf-scorecard
