@@ -28,6 +28,7 @@ import json
 import re
 import sys
 import textwrap
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -115,7 +116,11 @@ def _rewrite_entry(text: str, old_id: str, values: dict[str, Any]) -> str:
     ]
 
     index = _key_line(entry, "carried_forward", 6)
-    cohorts = []
+    # Once every carried record is listed upstream again, the list is empty;
+    # a bare key would read back as null.
+    cohorts = [
+        "      carried_forward:" if values["carried_forward"] else "      carried_forward: []"
+    ]
     for cohort in values["carried_forward"]:
         cohorts += [
             f"        - from_snapshot: {cohort['from_snapshot']}",
@@ -123,7 +128,7 @@ def _rewrite_entry(text: str, old_id: str, values: dict[str, Any]) -> str:
             "          benchmark_ids:",
             *(f"            - {json.dumps(source_id)}" for source_id in cohort["benchmark_ids"]),
         ]
-    entry[index + 1 : _block_end(entry, index, 6)] = cohorts
+    entry[index : _block_end(entry, index, 6)] = cohorts
 
     return "\n".join(lines[:start] + entry + lines[end:])
 
@@ -162,23 +167,24 @@ def refresh(
     rows = exporter.carry_forward(exported, previous)
     payload = _csv_bytes(rows)
     digest = hashlib.sha256(payload).hexdigest()
-    if digest == entry["benchmark_sha256"]:
-        return None
 
     carried_ids = {row["benchmark_id"] for row in rows} - upstream_ids
     options = entry.get("adapter_options") or {}
+    registered_cohorts = options.get("carried_forward") or []
     already_carried = {
-        source_id
-        for cohort in options.get("carried_forward") or []
-        for source_id in cohort["benchmark_ids"]
+        source_id for cohort in registered_cohorts for source_id in cohort["benchmark_ids"]
     }
     cohorts = exporter.update_cohorts(
-        options.get("carried_forward") or [],
+        registered_cohorts,
         upstream_ids,
         carried_ids,
         from_snapshot=entry["id"],
         crawled_at=entry["crawled_at"],
     )
+    # A record that only drops out of upstream, or only comes back, leaves
+    # every row byte for byte the same, yet its crawl time changes.
+    if digest == entry["benchmark_sha256"] and cohorts == registered_cohorts:
+        return None
     day = crawled_at[:10]
     values = {
         "id": f"claire_radar_{day}",
@@ -211,7 +217,21 @@ def refresh(
         old_file.unlink()
     registry.write_text(new_text, encoding="utf-8", newline="\n")
 
-    before = {row["benchmark_id"]: row["record_sha256"] for row in previous}
+    before = {row["benchmark_id"]: row for row in previous}
+    changed = [
+        (before[row["benchmark_id"]], row)
+        for row in exported
+        if row["benchmark_id"] in before
+        and before[row["benchmark_id"]]["record_sha256"] != row["record_sha256"]
+    ]
+    # Which exported columns moved, so a reviewer can tell a renamed or
+    # re-reviewed record from one whose upstream object changed only inside.
+    columns = Counter(
+        column
+        for old, new in changed
+        for column in exporter.FIELDS
+        if column not in {"extra_json", "record_sha256"} and old[column] != new[column]
+    )
     return {
         "id": values["id"],
         "previous_id": entry["id"],
@@ -219,11 +239,8 @@ def refresh(
         "crawled_at": crawled_at,
         "upstream": len(upstream_ids),
         "added": sorted(upstream_ids - set(before)),
-        "updated": sum(
-            1
-            for row in exported
-            if row["benchmark_id"] in before and before[row["benchmark_id"]] != row["record_sha256"]
-        ),
+        "updated": len(changed),
+        "changed_columns": dict(columns.most_common()),
         "newly_carried": sorted(carried_ids - already_carried),
         "carried": len(carried_ids),
         "total": len(rows),
@@ -246,6 +263,17 @@ def summary_markdown(result: dict[str, Any]) -> str:
         f"| Kept although upstream no longer lists them | {result['carried']:,} |",
         f"| Snapshot total (was {result['previous_total']:,}) | {result['total']:,} |",
     ]
+    if result["updated"]:
+        moved = ", ".join(
+            f"`{name}` {count:,}" for name, count in result["changed_columns"].items()
+        )
+        lines += [
+            "",
+            "Exported columns that changed: "
+            + (moved or "none")
+            + ". Every other change is inside the upstream record each row embeds "
+            "(`extra_json`), such as its attention counts.",
+        ]
     if result["newly_carried"]:
         lines += [
             "",
