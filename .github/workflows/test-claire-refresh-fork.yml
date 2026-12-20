@@ -10,9 +10,10 @@ name: TEST ONLY claire refresh (fork)
 # other pull request; a pull request opened with GITHUB_TOKEN starts no
 # workflows. The app needs "Pull requests: write" on this repository.
 #
-# While a refresh pull request is open, a run changes nothing. A reviewer's
-# commits on that branch are never overwritten, and the next run after it is
-# merged or closed starts again from the newest upstream commit.
+# While a refresh pull request is open, a run changes nothing, and each run
+# pushes a branch of its own, so a reviewer's commits are never overwritten.
+# The next run after that pull request is merged or closed starts again from
+# the newest upstream commit.
 on:
   push:
     branches: [test/1661-workflow]
@@ -38,8 +39,11 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          open="$(gh pr list --repo "$REPO" --state open --limit 200 --json number,headRefName \
-            --jq '[.[] | select(.headRefName | startswith("automation/claire-radar-")) | .number] | join(" ")')"
+          # Every open pull request, page by page; only this repository's own
+          # refresh branches count, not a fork's branch of the same name.
+          open="$(gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+            --jq '.[] | select(.head.repo.full_name == $ENV.REPO and (.head.ref | startswith("automation/claire-radar-"))) | .number' |
+            tr '\n' ' ' | sed 's/ $//')"
           if [ -n "$open" ]; then
             echo "::notice::Refresh pull request #${open} is still open; nothing to do"
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -103,5 +107,4 @@ jobs:
         run: |
           cat "$RUNNER_TEMP/summary.md"
           git diff --cached --stat
-          git diff --cached -- data/leaderboard_snapshots.yml | head -80
-          echo "day=${{ steps.refresh.outputs.day }}"
+          echo "branch would be automation/claire-radar-${{ steps.refresh.outputs.day }}-${GITHUB_RUN_ID}"
